@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 import config as _config
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, WithJsonSchema, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, WithJsonSchema, model_serializer, model_validator
 
 from .property_model import ExplainPropertyOptions, ExplainPropertyResult, PropertyExplanation
 
@@ -74,11 +74,7 @@ TOKEN_BUDGET_SOFT_LIMIT = 80_000
 class EvidenceOutputOptions(SchemaModel):
     output_format: Literal["full", "compact"] = Field(
         default="full",
-        description=(
-            "full: original result. compact: lossless traceweave.compact.v1 "
-            "{result,references}; refs are response-local JSON pointers, not cursors/handles. "
-            "Same coverage/display limits."
-        ),
+        description="Lossless compact.v1 JSON pointers refer to this response. Both formats retain the same evidence.",
     )
 
 
@@ -89,7 +85,7 @@ LEGACY_COMPACT_OUTPUT_TOOLS = frozenset({
     "inspect_tlul", "reconstruct_transactions", "resolve_packed_fields",
     "suggest_handshakes", "suggest_protocol_bundles", "sweep_handshakes",
     "diff_first_divergence", "trace_divergence", "trace_x_source",
-    "scan_structural_risks", "get_diagnostic_snapshot",
+    "scan_structural_risks", "get_diagnostic_snapshot", "find_signal_loads",
 })
 COMPACT_OUTPUT_TOOLS = LEGACY_COMPACT_OUTPUT_TOOLS | {"explain_signal_driver"}
 
@@ -898,12 +894,12 @@ class SignalValue(SchemaModel):
 
 
 class WaveformSelection(SchemaModel):
-    """Exact dump declaration: ordered bits or lsb+width."""
-    path: str = Field(min_length=1, max_length=16384, description="Exact declaration path returned by search_signals.")
+    """Ordered bits or lsb+width."""
+    path: str = Field(min_length=1, max_length=16384, description="Exact search_signals path.")
     bits: list[StrictInt] | None = Field(default=None, min_length=1, max_length=4096,
-        description="Unique declared indices, MSB first. Supply bits OR lsb+width.")
-    lsb: StrictInt | None = Field(default=None, description="Declared start index; width extends toward the declaration's left bound.")
-    width: StrictInt | None = Field(default=None, ge=1, le=4096, description="Number of selected bits; requires lsb.")
+        description="Unique declared indices, MSB first.")
+    lsb: StrictInt | None = Field(default=None, description="Start index, extending toward the left bound.")
+    width: StrictInt | None = Field(default=None, ge=1, le=4096, description="Bit count from lsb.")
 
     @model_validator(mode="after")
     def validate_selection(self):
@@ -927,7 +923,7 @@ class WaveformSelectionReceipt(SchemaModel):
 
 class ExpressionMember(SchemaModel):
     name: str = Field(min_length=1, max_length=256)
-    lsb: StrictInt = Field(ge=0, le=4095, description="Member offset from the packed aggregate's least significant bit.")
+    lsb: StrictInt = Field(ge=0, le=4095, description="Offset from the aggregate LSB.")
     type: "ExpressionType"
 
 
@@ -941,16 +937,16 @@ ExpressionRange = Annotated[
 
 
 class ExpressionType(SchemaModel):
-    """Explicit integral type; width is packed bits per element."""
-    width: StrictInt = Field(ge=1, le=4096, description="Total packed bits per element; {width:8} describes unsigned [7:0].")
-    signed: bool = Field(default=False, description="Declared signedness; default unsigned.")
-    two_state: bool = Field(default=False, description="True for two-state; default four-state.")
+    """Explicit integral type."""
+    width: StrictInt = Field(ge=1, le=4096, description="Packed bits per element.")
+    signed: bool = Field(default=False, description="Signed when true.")
+    two_state: bool = Field(default=False, description="Two-state when true.")
     packed: list[ExpressionRange] = Field(default_factory=list, max_length=8,
-        description="Declared [left,right] ranges, outermost first; e.g. [[3,0],[7,0]] for four packed bytes.")
+        description="[left,right] ranges, outermost first.")
     unpacked: list[ExpressionRange] = Field(default_factory=list, max_length=8,
-        description="Unpacked [left,right] ranges, outermost first; requires elements or path_template.")
+        description="Outer unpacked ranges first. Supply elements or path_template.")
     members: list[ExpressionMember] = Field(default_factory=list, max_length=128,
-        description="Packed struct/union: name, lsb, type. Packed arrays use the innermost aggregate; its final packed range is flattened bits.")
+        description="Struct/union fields of the innermost aggregate. Its final packed range is flattened.")
 
 
 class ExpressionElement(SchemaModel):
@@ -961,9 +957,9 @@ class ExpressionElement(SchemaModel):
 class ExpressionArray(SchemaModel):
     """Sparse elements or bounded 1D path template."""
     elements: list[ExpressionElement] = Field(default_factory=list, max_length=128,
-        description="Exact sparse mappings. Missing elements remain missing evidence.")
+        description="Sparse mappings of recorded elements.")
     path_template: str | None = Field(default=None, min_length=1, max_length=16384,
-        description="Instead of elements: one {index}, e.g. tb.m[{index}][7:0]; expand types.<name>.unpacked (1D, <=128).")
+        description="One {index} expands a 1D unpacked range of at most 128.")
 
     @model_validator(mode="after")
     def check_mapping(self):
@@ -1423,13 +1419,72 @@ class HierarchyRecoveryReceipt(SchemaModel):
     note: str | None = None
 
 
+class DriverRuntimeCheck(SchemaModel):
+    wave_identity_sha256: str | None = None
+    source_wave_association: Literal["not_proven"] = "not_proven"
+    status: Literal['consistent', 'inconsistent', 'inconclusive', 'unsupported']
+    value_relation: Literal['equal', 'different', 'unknown']
+    backend: str
+    artifact_sha256: str | None = None
+    time_ps: int
+    time_fs: int
+    sample_phase: Literal['before', 'after']
+    sample_relation: Literal['strict_before', 'at_or_before']
+    scope: Literal['single_combinational_driver_sample']
+    timing_model: Literal['zero_delay_combinational'] = 'zero_delay_combinational'
+    boundary: str | None = None
+    target: dict[str, Any] | None = None
+    expected_value: str | None = None
+    actual_value: str | None = None
+    dependencies: list[dict[str, Any]] = Field(default_factory=list, max_length=32)
+    branches: list[dict[str, Any]] = Field(default_factory=list)
+    gaps: list[str] = Field(default_factory=list)
+    output_truncated: bool = False
+    events_read: int = 0
+    read_bytes: int = 0
+    limits: dict[str, int] = Field(default_factory=dict)
+
+
+class DriverStateObservation(SchemaModel):
+    version: Literal['1.0'] = '1.0'
+    status: Literal['observed', 'inconclusive', 'unsupported']
+    backend: str
+    artifact_sha256: str | None = None
+    wave_identity_sha256: str | None = None
+    source_wave_association: Literal['not_proven'] = 'not_proven'
+    scope: Literal['single_target_latest_edge'] = 'single_target_latest_edge'
+    time_ps: int
+    history_start_ps: int
+    sample_phase: Literal['before', 'after']
+    boundary: str | None = None
+    target: dict[str, Any] | None = None
+    clock: dict[str, Any] | None = None
+    trigger_time_ps: int | None = None
+    previous_state: dict[str, Any] | None = None
+    computed_value: str | None = None
+    actual_state: dict[str, Any] | None = None
+    value_relation: Literal['equal', 'different', 'unknown'] = 'unknown'
+    action: Literal['assign', 'hold'] | None = None
+    selected_branch_id: str | None = None
+    branches: list[dict[str, Any]] = Field(default_factory=list)
+    dependencies: list[dict[str, Any]] = Field(default_factory=list, max_length=32)
+    conversions: list[dict[str, Any]] = Field(default_factory=list)
+    gaps: list[str] = Field(default_factory=list)
+    output_truncated: bool = False
+    events_read: int = 0
+    read_bytes: int = 0
+    limits: dict[str, int] = Field(default_factory=dict)
+
+
 class ExplainDriverResult(SchemaModel):
+    runtime_check: DriverRuntimeCheck | None = None
+    state_update_context: DriverStateObservation | None = None
     native_route: NativeRouteReceipt | None = None
     hierarchy_recovery: HierarchyRecoveryReceipt | None = None
     dependency_context: dict[str, Any] | None = None
     wave_design_binding: dict[str, Any] | None = None
     signal_path: str
-    wave_path: str
+    wave_path: str | None = None
     resolved_rtl_name: str
     resolved_module: str | None = None
     resolved_instance_path: str | None = None
@@ -1663,6 +1718,18 @@ class SourceGraphScopeMatchReceipt(SchemaModel):
 
 
 class SourceGraphBackendReceipt(SchemaModel):
+    source_graph_path: str | None = None
+    design_id: str | None = None
+    artifact_id: str | None = None
+    archive_coverage: Literal["partial", "complete"] | None = None
+    archive_status: Literal["built", "memory_hit", "disk_open"] | None = None
+    archive_tops: list[str] | None = None
+    archive_diagnostics: dict[str, Any] | None = None
+    query_gaps: list[dict[str, Any]] | None = None
+    query_gap_count: int | None = None
+    source_log_identities: list[list[str]] | None = None
+    full_graph_build_count: int | None = None
+    index_recovery_count: int | None = None
     adapter_status: Literal["ready", "blocked", "disabled", "invalid"]
     bootstrap_context: dict[str, Any] | None = None
     request_timeout_sec: float | None = None
@@ -2020,7 +2087,21 @@ class LoadEnumerationReceipt(SchemaModel):
     continuation_supported: Literal[False] = False
 
 
+class LoadActivity(SchemaModel):
+    time_ps: int
+    sample_phase: Literal["before", "after"]
+    backend: str
+    rows: list[dict[str, Any]]
+    state_observations: dict[str, DriverStateObservation] | None = None
+    artifact_sha256: str | None = None
+    wave_identity_sha256: str | None = None
+    source_wave_association: Literal["not_proven"]
+    gaps: list[str]
+    output_truncated: bool
+
+
 class FindSignalLoadsResult(SchemaModel):
+    load_activity: LoadActivity | None = None
     native_route: NativeRouteReceipt | None = None
     wave_design_binding: dict[str, Any] | None = None
     signal_path: str
@@ -2271,6 +2352,11 @@ class DivergenceQueryContext(DivergenceContext):
 
     @model_validator(mode="after")
     def explicit_design_identity(self):
+        if {"source_graph_path", "source_graph_out_dir", "rebuild_source_graph"} & self.model_fields_set:
+            from .archive_connectivity import validate
+            validate(self.model_dump(exclude_unset=True))
+            if getattr(self, "source_graph_path", None) is not None:
+                return self
         if self.design_handle is None:
             if self.compile_log is None and not (getattr(self, "kdb_path", None) and self.top_hint):
                 raise ValueError("compile_log_or_design_handle_required")
@@ -2976,6 +3062,8 @@ class DiffValueDistributionResult(SchemaModel):
 
 # Explicit dual-context divergence tracing; no mutable current-session defaults.
 class XHistoryInput(SchemaModel):
+    source_graph_out_dir: str | None = None
+    rebuild_source_graph: StrictBool = False
     mode: Literal["history"] = "history"
     wave_path: str = Field(min_length=1)
     signal_path: str = Field(min_length=1)
@@ -3000,6 +3088,9 @@ class NativeXHistoryInput(XHistoryInput):
 
 
 class DivergenceSide(DivergenceQueryContext):
+    source_graph_path: str | None = Field(default=None, min_length=1)
+    source_graph_out_dir: str | None = Field(default=None, min_length=1)
+    rebuild_source_graph: StrictBool = False
     kdb_path: str | None = Field(default=None, min_length=1)
     backend_preference: Literal["auto", "source"] = "auto"
     retry_npi: bool = False

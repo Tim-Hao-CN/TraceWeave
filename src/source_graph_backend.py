@@ -196,6 +196,8 @@ def _query_receipt(
         "confidence": _aggregate_confidence(result.matches),
         "match_count": len(result.matches),
         "unresolved_boundary_codes": _gap_codes(result),
+        "query_gap_count": len(result.unresolved_boundaries),
+        "query_gaps": [asdict(gap) for gap in result.unresolved_boundaries[:32]],
         "traversed_binding_edges": result.traversed_binding_edges,
         "max_depth": result.max_depth,
         "visited_state_count": result.visited_state_count,
@@ -483,6 +485,7 @@ class SourceGraphConnectivityBackend:
         max_depth: int = 1,
         include_expr: bool = True,
         kind_filter: list[str] | None = None,
+        activity_candidates: bool = False,
         simulator: str = "auto",
     ) -> dict[str, Any]:
         del compile_log, top_hint, simulator
@@ -506,6 +509,20 @@ class SourceGraphConnectivityBackend:
             requested_signal_path=signal_path,
             claim_semantics=claim_semantics,
         )
+        if activity_candidates:
+            for row, match in zip(result["loads"], query.matches):
+                if match.source:
+                    dependency = match.dependencies[0]
+                    target_bits = dependency.target.bits
+                    if dependency.exact_bit_mapping:
+                        target_bits = tuple(dst for src, dst in zip(dependency.source.bits, target_bits)
+                                            if src in match.source.bits)
+                    row["_activity_candidates"] = [dict(
+                        target=match.target.path(), target_bits=list(target_bits),
+                        source=match.source.path(), source_bits=list(match.source.bits),
+                        role=match.dependency_role, assignment=match.fact_id,
+                        port_hops=[hop.edge_id for hop in match.traversal],
+                    )]
         result["_source_graph_query_receipt"] = _query_receipt(
             query,
             claim_semantics=claim_semantics,
@@ -565,15 +582,11 @@ class SourceGraphConnectivityBackend:
         port = definition.port(port_name)
         if port is None or not port.interface_definition:
             return None, None
-        candidates = [
-            item
-            for item in self._entry.ir.definitions
-            if item.definition_id == port.interface_definition
-            or item.name == port.interface_definition
-        ]
-        if len(candidates) != 1:
+        try:
+            interface = self._entry.query_engine._definition_by_name(port.interface_definition)
+        except KeyError:
             return None, None
-        for declaration in candidates[0].signals:
+        for declaration in interface.signals:
             if declaration.name == member_name:
                 return declaration.location.file, declaration.location.line
         return None, None

@@ -119,7 +119,7 @@ from src.source_graph_contract import (
     compute_source_graph_query_key,
 )
 from src.source_graph_production import get_source_graph_runtime, source_graph_runtime_created
-from src.source_graph_runtime import PrepareStatus
+from src.source_graph_runtime import PrepareStatus, source_artifact_fingerprint
 from src.source_graph_x_trace import (
     SourceGraphTraceConnectivityBackend,
     SourceGraphTraceFallbackRequired,
@@ -2811,9 +2811,9 @@ def _source_graph_receipt_from_prepare(
         ),
         "build_key_sha256": outcome.build_key.digest,
         "cache_lookup_reason": outcome.cache_lookup_reason.value,
-        "artifact_fingerprint_sha256": outcome.build_key.digest,
+        "artifact_fingerprint_sha256": source_artifact_fingerprint(entry) if entry and getattr(entry, "archive", None) else outcome.build_key.digest,
         "selected_artifact_fingerprint_sha256": (
-            entry.build_key.digest if entry is not None else None
+            source_artifact_fingerprint(entry) if entry is not None else None
         ),
         "query_fingerprint_sha256": compute_source_graph_query_key(
             plan.request.query_identity
@@ -2861,6 +2861,9 @@ def _source_graph_receipt_from_prepare(
             "complete_for_request": outcome.scope_match.complete_for_request,
             "reason": outcome.scope_match.reason,
         }
+    if getattr(entry, "archive", None):
+        from src.archive_connectivity import archive_receipt
+        receipt.update(archive_receipt(entry, outcome.metrics.cache_tier.value, outcome.metrics.actual_build_count))
     if outcome.blocker is not None:
         receipt["blocker"] = outcome.blocker.to_dict(include_message=False)
     return receipt
@@ -2872,6 +2875,8 @@ def _merge_source_graph_query_receipt(
     *,
     query_wall_ms: float,
 ) -> None:
+    if receipt.get("source_graph_path") and "query_gaps" in query:
+        receipt.update(query_gaps=query["query_gaps"], query_gap_count=query["query_gap_count"])
     receipt["query_status"] = query.get("status")
     receipt["query_confidence"] = query.get("confidence")
     receipt["query_match_count"] = int(query.get("match_count", 0))
@@ -3079,6 +3084,8 @@ async def _call_public_connectivity_operation(
                 include_expr=args.get("include_expr", True),
                 kind_filter=args.get("kind_filter"),
                 simulator=simulator,
+                **({"activity_candidates": True} if backend.name in {"verdi_npi", "source_graph"} and
+                    ("check_at_time_ps" in args or "state_observation" in args) else {}),
             )
 
     if backend.name in {"static", "source_graph"}:
@@ -3087,6 +3094,10 @@ async def _call_public_connectivity_operation(
         raw = await _call_connectivity_backend(backend, query)
     if not isinstance(raw, dict):
         raise TypeError("connectivity backend result must be a mapping")
+    if operation == "loads" and raw.get("backend", backend.name) == backend.name and (
+            "check_at_time_ps" in args or "state_observation" in args):
+        from src.load_activity import attach
+        await attach(sys.modules[__name__], raw, backend, args, simulator)
     return raw
 
 
@@ -3246,7 +3257,9 @@ async def _bind_wave_design_root(args, simulator, signal_key="signal_path"):
     if not args.get("wave_path") or not str(args.get(signal_key, "")).startswith("TOP."):
         return None
     prepared = args.get("_prepared_design") or args.get("_native_query")
-    if prepared is not None:
+    if args.get("_archive") is not None:
+        compile_result = args["_archive"].compile_result
+    elif prepared is not None:
         compile_result = prepared.context.compile_result()
         if compile_result is None:
             from src.wave_design_binding import bind_kdb_root
@@ -3282,46 +3295,118 @@ async def _attach_driver_dependencies(result, backend, args, simulator):
     Semantic work stays outside the wave lock. Failure of this optional query
     never changes the selected driver backend or overwrites its positive facts.
     """
-    if not args.get('include_dependencies', False):
+    dependencies = args.get('include_dependencies', False)
+    checking = 'check_at_time_ps' in args
+    observing = 'state_observation' in args
+    if not dependencies and not checking and not observing:
         return
     from src.driver_dependencies import inventory, unavailable, LIMITS
+    from src.driver_consistency import check_driver, unavailable as check_unavailable
+    from src.state_observation import observe_state, resolve_request, unavailable as state_unavailable
+    from src.scope_metadata import ScopeIdentityChanged, file_identity
+    at = (args['_driver_check_time_ps'] if '_driver_check_time_ps' in args else
+          _resolve_time(args['check_at_time_ps']) if checking else 0)
+    phase = args.get('check_sample_phase', 'after')
+    state_request = (args.get('_state_observation') or
+                     resolve_request(args['state_observation'], _resolve_time)) if observing else None
+    def missing_state(reason, status='unsupported'):
+        return state_unavailable(backend.name, state_request['time_ps'], state_request['history_start_ps'],
+                                 state_request['sample_phase'], reason, status=status)
     reason = ('testbench_driven' if result.get('driver_status') == 'testbench_driven'
               else 'dynamic_evidence_unavailable')
     context = unavailable(backend.name, reason)
+    dependencies_ready = False
+    check_context = check_unavailable(backend.name, at, phase, reason) if checking else None
+    state_context = missing_state(reason) if observing else None
     if backend.name not in {'source_graph', 'verdi_npi'} or reason == 'testbench_driven':
-        result['dependency_context'] = context
+        if dependencies:
+            result['dependency_context'] = context
+        if checking:
+            result['runtime_check'] = check_context
+        if observing:
+            result['state_update_context'] = state_context
         return
     deadline = time.monotonic() + LIMITS['timeout_sec']
+    for owner in (backend, args.get('_native_query'), args.get('_prepared_design')):
+        remaining_deadline = getattr(owner, '_request_deadline', None) or getattr(owner, 'deadline', None)
+        if remaining_deadline is not None:
+            deadline = min(deadline, remaining_deadline)
     def query():
         return backend.get_dynamic_step(signal_path=args['signal_path'],
             compile_log=args['compile_log'], top_hint=args.get('top_hint'), simulator=simulator,
-            **({'include_dependency_candidates': True} if backend.name == 'verdi_npi' else {}))
+            **({'include_dependency_candidates': True} if backend.name == 'verdi_npi' and (dependencies or observing) else {}))
     try:
-        async with asyncio.timeout(LIMITS['timeout_sec']):
+        async with asyncio.timeout(max(0, deadline - time.monotonic())):
+            wave_identity = file_identity(args['wave_path']) if checking or observing else None
             step = (await _run_in_cancellable_thread(query) if backend.name == 'source_graph'
                     else await _call_connectivity_backend(backend, query))
             if step.get('backend') != backend.name:
                 context = unavailable(backend.name, 'dependency_backend_mismatch')
+                if checking:
+                    check_context = check_unavailable(backend.name, at, phase, 'driver_check_backend_mismatch')
+                if observing:
+                    state_context = missing_state('state_observation_backend_mismatch')
             elif time.monotonic() >= deadline:
                 context = unavailable(backend.name, 'dependency_timeout')
+                if checking:
+                    check_context = check_unavailable(backend.name, at, phase, 'driver_check_timeout', status='inconclusive')
+                if observing:
+                    state_context = missing_state('state_observation_timeout', 'inconclusive')
             else:
                 entry = getattr(backend, '_entry', None)
-                context = await _run_in_wave_thread(args['wave_path'], lambda: inventory(
-                    step, _get_parser(args['wave_path']), binding=args.get('_wave_design_binding'),
-                    engine=entry.query_engine if entry else None, deadline=deadline))
-    except (OperationCancelled, KdbBindingChanged, ExecutionBindingChanged, CaptureAborted):
+                if dependencies:
+                    context = await _run_in_wave_thread(args['wave_path'], lambda: inventory(
+                        step, _get_parser(args['wave_path']), binding=args.get('_wave_design_binding'),
+                        engine=entry.query_engine if entry else None, deadline=deadline))
+                    dependencies_ready = True
+                if checking or observing:
+                    if (result.get('traversal') or {}).get('search_exhaustive') is False:
+                        step = {**step, 'complete': False,
+                                'gaps': [*step.get('gaps', ()), 'driver_set_incomplete']}
+                    anchor = getattr(backend, '_bound_kdb_anchor', None)
+                    artifact = ((getattr(entry, 'archive', None) or {}).get('artifact_id')
+                                or getattr(entry, 'ir_fingerprint_sha256', None) or getattr(anchor, 'identity_sha256', None))
+                if checking:
+                    check_context = await _run_in_wave_request(args['wave_path'], lambda: check_driver(
+                        step, _get_parser(args['wave_path']), at=at, phase=phase,
+                        binding=args.get('_wave_design_binding'), engine=entry.query_engine if entry else None,
+                        deadline=deadline, expected_identity=wave_identity, artifact_sha256=artifact))
+                if observing:
+                    anchor = getattr(backend, '_bound_kdb_anchor', None)
+                    state_context = await _run_in_wave_request(args['wave_path'], lambda: observe_state(
+                        step, _get_parser(args['wave_path']), at=state_request['time_ps'],
+                        start=state_request['history_start_ps'], phase=state_request['sample_phase'],
+                        binding=args.get('_wave_design_binding'), engine=entry.query_engine if entry else None,
+                        deadline=deadline, expected_identity=wave_identity,
+                        artifact_sha256=artifact or getattr(anchor, 'identity_sha256', None)))
+    except (OperationCancelled, KdbBindingChanged, ExecutionBindingChanged, CaptureAborted, ScopeIdentityChanged):
         raise
     except TimeoutError:
-        context = unavailable(backend.name, 'dependency_timeout')
+        if not dependencies_ready:
+            context = unavailable(backend.name, 'dependency_timeout')
+        if checking:
+            check_context = check_unavailable(backend.name, at, phase, 'driver_check_timeout', status='inconclusive')
+        if observing:
+            state_context = missing_state('state_observation_timeout', 'inconclusive')
     except Exception:
-        context = unavailable(backend.name, 'dependency_query_failed')
-    if result.get('traversal', {}).get('search_exhaustive') is False:
+        if not dependencies_ready:
+            context = unavailable(backend.name, 'dependency_query_failed')
+        if checking:
+            check_context = check_unavailable(backend.name, at, phase, 'driver_check_query_failed', status='inconclusive')
+        if observing:
+            state_context = missing_state('state_observation_query_failed', 'inconclusive')
+    if (result.get('traversal') or {}).get('search_exhaustive') is False:
         context['complete'] = False
         context['gaps'] = sorted(set(context['gaps']) | {'driver_set_incomplete'})
-    result['dependency_context'] = context
+    if dependencies:
+        result['dependency_context'] = context
+    if checking:
+        result['runtime_check'] = check_context
+    if observing:
+        result['state_update_context'] = state_context
 
 
-def _select_prepared_backend(entry, deferred):
+def _select_prepared_backend(entry, deferred, *, rebuild_source_graph=False):
     """Use the handle's fixed candidate and policy without a new probe."""
     from src.connectivity_backend import select_backend
     binding = entry.binding
@@ -3330,6 +3415,9 @@ def _select_prepared_backend(entry, deferred):
     status["connectivity_route"] = (
         "source_graph" if entry.context.backend_preference == "source" else binding.route.mode
     )
+    if rebuild_source_graph:
+        status["connectivity_route"] = "source_graph"
+        return deferred, status, "npi_skipped_by_policy"
     if binding.route.error_code:
         status["connectivity_route_error"] = binding.route.error_code
     if not binding.npi_candidate or entry.npi_failure is not None:
@@ -3384,7 +3472,7 @@ async def _query_prepared_source(*, operation, args, simulator, config):
     started = time.perf_counter()
     budget.remaining()
     plan = await _run_in_cancellable_thread(lambda: build_prepared_source_plan(
-        context=context, operation=operation, args=args, config=config))
+        context=context, operation=operation, args=args, config=config, full_design=True))
     receipt = _blocked_source_graph_receipt("blocked", code="source_context_unavailable", stage="target_scope")
     reason = "source_graph_context_unavailable"
     result = None
@@ -3445,7 +3533,7 @@ async def _query_prepared_source(*, operation, args, simulator, config):
         _merge_source_graph_query_receipt(receipt, query, query_wall_ms=(time.perf_counter() - query_started) * 1000)
         aggregate["query_wall_ms"] = aggregate.get("query_wall_ms", 0) + receipt["metrics"]["query_wall_ms"]
         budget.account_query(query)
-        receipt.update(final_artifact_fingerprint_sha256=outcome.entry.build_key.digest,
+        receipt.update(final_artifact_fingerprint_sha256=source_artifact_fingerprint(outcome.entry),
                        single_artifact_provenance=True, final_artifact_scope_match=True)
         reason = "source_graph_coverage_inconclusive"
         found = query.get("status") == "found"
@@ -3454,7 +3542,7 @@ async def _query_prepared_source(*, operation, args, simulator, config):
         truncated = any(query.get(key, False) for key in (
             "query_truncated", "state_truncated", "edge_truncated", "assignment_truncated",
             "evidence_truncated", "frontier_truncated", "traversal_truncated", "output_truncated"))
-        if found or query.get("coverage_status") == "complete":
+        if outcome.entry.archive or found or query.get("coverage_status") == "complete":
             break
         if budget.exhausted or limited or truncated:
             receipt["blocker"] = {"code": "source_query_budget_exceeded", "stage": "query"}
@@ -3492,6 +3580,10 @@ async def _query_prepared_source(*, operation, args, simulator, config):
             result = await _call_signal_path_backend(backend, args=args, simulator=simulator)
             result["backend"] = backend.name
             receipt["fallback_used"] = True
+        elif reason == "source_graph_dependency_blocked" and not args.get("allow_bounded_bootstrap"):
+            # The caller owns the whole-result Static recomputation and its receipt.
+            await validate_execution()
+            return None, receipt, reason
         else:
             claims = {"positive_fact_confidence": None, "target_bit_coverage": "none",
                       "global_coverage_status": "inconclusive", "exhaustive_search": False,
@@ -3520,6 +3612,8 @@ async def _route_public_connectivity(
 ) -> tuple[dict, dict]:
     """Route one public driver/load request without mixed provenance."""
 
+    if args.get("_archive") is not None:
+        return await args["_archive"].connectivity(sys.modules[__name__], operation, args, simulator)
     from src.connectivity_backend import (  # noqa: PLC0415
         DeferredConnectivityFallbackBackend,
         StaticConnectivityBackend,
@@ -3531,7 +3625,8 @@ async def _route_public_connectivity(
     deferred = DeferredConnectivityFallbackBackend()
     npi_selection_reason: str | None = None
     if prepared is not None:
-        npi_backend, backend_status, npi_selection_reason = _select_prepared_backend(prepared, deferred)
+        npi_backend, backend_status, npi_selection_reason = _select_prepared_backend(prepared, deferred, **(
+            {"rebuild_source_graph": True} if args.get("rebuild_source_graph") else {}))
     else:
         backend_status = await _run_in_cancellable_thread(
             lambda: (probe_verdi_backend(bound.compile_result, compile_log_path=args["compile_log"])
@@ -3665,22 +3760,6 @@ async def _route_public_connectivity(
         raise NativeFallback(attempts)
 
     config = get_source_graph_execution_config()
-    if prepared is not None and config.enabled and config.valid:
-        clean, source_receipt, source_reason = await _query_prepared_source(
-            operation=operation, args=args, simulator=simulator, config=config)
-        actual = clean.get("backend", "source_graph")
-        usable = source_receipt.get("query_status") == "found"
-        attempts.append(_backend_attempt("source_graph", "success" if usable else "inconclusive",
-            reason=None if usable else source_reason, coverage_status=source_receipt.get("coverage_status")))
-        if actual == "static":
-            attempts.append(_backend_attempt("static", "success"))
-        status = _finalize_public_connectivity_status(
-            backend_status=backend_status, selected_backend=selected_backend, actual_backend=actual,
-            attempts=attempts, fallback_reason=fallback_reason if usable else source_reason,
-            npi_backend=npi_backend if npi_selected else None, npi_execution=npi_execution,
-            source_graph_receipt=source_receipt, npi_kdb_status=npi_kdb_status)
-        return clean, status
-
     source_graph_receipt: dict
     source_graph_reason: str
     bootstrap_receipt: dict | None = None
@@ -3691,7 +3770,22 @@ async def _route_public_connectivity(
             args["compile_log"], simulator
         ))
         bootstrap_active = existing_hierarchy is None
-    if not config.enabled:
+    if prepared is not None and config.enabled and config.valid:
+        clean, source_graph_receipt, source_graph_reason = await _query_prepared_source(
+            operation=operation, args=args, simulator=simulator, config=config)
+        usable = source_graph_receipt.get("query_status") == "found"
+        attempt_status = "success" if usable else "inconclusive"
+        attempts.append(_backend_attempt(
+            "source_graph", attempt_status if clean is not None else "blocked",
+            reason=None if usable else source_graph_reason, coverage_status=source_graph_receipt.get("coverage_status")))
+        if clean is not None:
+            status = _finalize_public_connectivity_status(
+                backend_status=backend_status, selected_backend=selected_backend, actual_backend="source_graph",
+                attempts=attempts, fallback_reason=fallback_reason if usable else source_graph_reason,
+                npi_backend=npi_backend if npi_selected else None, npi_execution=npi_execution,
+                source_graph_receipt=source_graph_receipt, npi_kdb_status=npi_kdb_status)
+            return clean, status
+    elif not config.enabled:
         source_graph_reason = "source_graph_disabled"
         source_graph_receipt = _blocked_source_graph_receipt(
             "disabled",
@@ -3893,7 +3987,7 @@ async def _route_public_connectivity(
                             query_wall_ms=query_wall_ms,
                         )
                         if outcome is not None and outcome.entry is not None:
-                            artifact_fingerprint = outcome.entry.build_key.digest
+                            artifact_fingerprint = source_artifact_fingerprint(outcome.entry)
                             attempted_artifacts[-1] = artifact_fingerprint
                         if query_receipt is not None:
                             attempted_query_count += 1
@@ -4260,6 +4354,16 @@ async def _route_public_connectivity(
     final_reason = source_graph_reason
     static_backend = StaticConnectivityBackend()
     if prepared is not None:
+        if not prepared.context.snapshot.complete or any(
+            gap.startswith("source_capture_") or gap == "include_depth_exceeded" for gap in prepared.context.gaps
+        ):
+            raise CaptureAborted("source_capture_incomplete")
+        # Recheck the pinned inputs before Static opens source text. The
+        # prepared dispatcher enforces the original deadline across both tiers.
+        await _validate_design_source(prepared.context, timeout_sec=min(30, args.get("timeout_sec", 30)))
+        await _validate_design_binding(prepared.binding, timeout_sec=min(5, args.get("timeout_sec", 30)))
+        if get_source_graph_execution_config() != args["_prepared_source_execution"]:
+            raise ExecutionBindingChanged()
         static_backend.bind_compile_context(prepared.context.compile_result())
     elif bound is not None:
         static_backend.bind_compile_context(bound.compile_result)
@@ -4276,6 +4380,8 @@ async def _route_public_connectivity(
     ):
         raise RuntimeError("Legacy Static result contains mixed provenance")
     static_unsupported = bool(
+        operation == "loads" and static_result.get("unsupported_reason") and not static_result.get("loads")
+    ) or bool(
         operation == "driver" and static_result.get("unsupported_reason")
         and not static_result.get("source_file")
         and not static_result.get("driver_chain")
@@ -4283,8 +4389,11 @@ async def _route_public_connectivity(
         and static_result.get("driver_status") not in {
             "resolved", "not_connected", "primary_input", "testbench_driven"}
     )
+    static_reason = None
+    if static_unsupported:
+        static_reason = "static_loads_unsupported" if operation == "loads" else static_result["unsupported_reason"]
     attempts.append(_backend_attempt("static", "inconclusive" if static_unsupported else "success",
-        reason=static_result.get("unsupported_reason") if static_unsupported else None))
+                                     reason=static_reason))
     # Keep one artifact's bounded check when Static has no supported fact.
     # No Static payload fields are merged into that result.
     actual_backend = "source_graph" if static_unsupported and inconclusive_source is not None else "static"
@@ -4383,6 +4492,8 @@ async def _route_public_signal_path(
 ) -> tuple[dict, dict]:
     """Route one path result through NPI, Source Graph, then Legacy Static."""
 
+    if args.get("_archive") is not None:
+        return await args["_archive"].connectivity(sys.modules[__name__], "path", args, simulator)
     from src.connectivity_backend import (  # noqa: PLC0415
         DeferredConnectivityFallbackBackend,
         StaticConnectivityBackend,
@@ -4393,7 +4504,8 @@ async def _route_public_signal_path(
     deferred = DeferredConnectivityFallbackBackend()
     npi_selection_reason: str | None = None
     if prepared is not None:
-        npi_backend, backend_status, npi_selection_reason = _select_prepared_backend(prepared, deferred)
+        npi_backend, backend_status, npi_selection_reason = _select_prepared_backend(prepared, deferred, **(
+            {"rebuild_source_graph": True} if args.get("rebuild_source_graph") else {}))
     else:
         backend_status = _safe_probe_backend(args["compile_log"], simulator)
         try:
@@ -5072,6 +5184,13 @@ async def _handle_trace_x_source(args: dict, simulator: str):
 
     mode = args.get("mode", "snapshot")
     prepared = args.get("_prepared_design") or args.get("_native_query")
+    if args.get("_archive") is not None:
+        archive = args["_archive"]
+        if mode == "history":
+            from src.x_history import trace_x_history
+            raw = {k: v for k, v in args.items() if k not in {"_archive", "source_graph_path"}}
+            return await trace_x_history(sys.modules[__name__], raw, bound_context=archive)
+        return await archive.snapshot_trace(sys.modules[__name__], args, simulator)
     if mode == "history":
         from src.x_history import trace_x_history
         if prepared is not None:
@@ -5115,7 +5234,8 @@ async def _handle_trace_x_source(args: dict, simulator: str):
     deferred = DeferredConnectivityFallbackBackend()
     npi_selection_reason: str | None = None
     if prepared is not None:
-        npi_backend, backend_status, npi_selection_reason = _select_prepared_backend(prepared, deferred)
+        npi_backend, backend_status, npi_selection_reason = _select_prepared_backend(prepared, deferred, **(
+            {"rebuild_source_graph": True} if args.get("rebuild_source_graph") else {}))
     else:
         backend_status = _safe_probe_backend(compile_log, simulator)
         try:
@@ -5290,7 +5410,7 @@ async def _handle_trace_x_source(args: dict, simulator: str):
     if prepared is not None:
         from src.prepared_source_trace import PreparedTracePlan, PreparedTraceArtifactGuard
         trace_plan_state = PreparedTracePlan(prepared.context, config,
-            min(args.get("_trace_deadline", float("inf")), args["_design_query_started"] + config.timeout_sec), max_depth)
+            min(args.get("_trace_deadline", float("inf")), args["_design_query_started"] + config.timeout_sec), max_depth, args)
 
     async def validate_source_trace():
         if trace_plan_state is None:
@@ -5534,7 +5654,7 @@ async def _handle_trace_x_source(args: dict, simulator: str):
                         break
 
                     assert outcome.entry is not None
-                    selected_artifact_fingerprint = outcome.entry.build_key.digest
+                    selected_artifact_fingerprint = source_artifact_fingerprint(outcome.entry)
                     attempted_artifact_fingerprints[-1] = selected_artifact_fingerprint
                     source_backend = _source_graph_backend_for_plan(outcome.entry, plan)
                     if trace_plan_state is not None:
@@ -7082,6 +7202,21 @@ async def list_tools():
                         "type": "boolean", "default": False,
                         "description": "Opt in to one-hop data/control/clock/reset candidates with exact wave selections and gaps (max 32). source is omitted when identical to wave. No values or active-branch verdict. Choose a window/phase, then sample with get_signals_by_cycle; query a direct data input separately for another hop.",
                     },
+                    "check_at_time_ps": {
+                        **_integer_or_string_schema(),
+                        "description": "Opt-in single-point combinational runtime_check.",
+                    },
+                    "check_sample_phase": {"type": "string", "enum": ["before", "after"]},
+                    "state_observation": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Opt-in one-target state evidence at the latest confirmed trigger in the given finite history. No search for an earlier write on hold. Shares the selected backend and a 10s evidence deadline; inspect gaps and source_wave_association.",
+                        "properties": {
+                            "time_ps": _integer_or_string_schema(),
+                            "history_start_ps": _integer_or_string_schema(),
+                            "sample_phase": {"type": "string", "enum": ["before", "after"], "default": "after"},
+                        },
+                        "required": ["time_ps", "history_start_ps"],
+                    },
                     "recursive": {
                         "type": "boolean",
                         "default": False,
@@ -7093,7 +7228,10 @@ async def list_tools():
                         "description": "Maximum recursive depth when recursive=true",
                     },
                 },
-                "required": ["signal_path", "wave_path"],
+                "dependentRequired": {"check_sample_phase": ["check_at_time_ps"], "check_at_time_ps": ["wave_path"],
+                                      "state_observation": ["wave_path"]},
+                "not": {"required": ["check_at_time_ps", "state_observation"]},
+                "required": ["signal_path"],
                 "anyOf": [{"required": ["compile_log"]}, {"required": ["design_handle"]}],
             },
         ),
@@ -8271,7 +8409,16 @@ async def list_tools():
     }
     native_selector = {"anyOf": [{"required": ["compile_log"]}, {"required": ["kdb_path", "top_hint"]}],
         "not": {"anyOf": [{"required": [k]} for k in ("handle", "design_handle", "compile_context")]}}
+    from src.archive_connectivity import TOOLS, IDENTITIES
     for tool in _tools:
+        if tool.name in TOOLS:
+            tool.inputSchema["properties"].update(
+                source_graph_path={"type": "string", "minLength": 1, "description": "Absolute archived manifest path."},
+                source_graph_out_dir={"type": "string", "minLength": 1},
+                rebuild_source_graph={"type": "boolean", "default": False})
+            tool.inputSchema["anyOf"].append({"required": ["source_graph_path"]})
+            tool.inputSchema.setdefault("allOf", []).append({"if": {"required": ["source_graph_path"]},
+                "then": {"propertyNames": {"not": {"enum": sorted(IDENTITIES)}}}})
         if tool.name in NATIVE_TOOLS:
             if tool.name in {"analyze_failure_event", "recommend_failure_debug_next_steps"}:
                 tool.description += " KDB-only log consumers require an explicit simulator."
@@ -8310,6 +8457,16 @@ async def list_tools():
                 "error means failure; follow error_code/recovery before retrying.")
         if tool.name in schemas.COMPACT_OUTPUT_TOOLS:
             properties.update(schemas.output_options_for_tool(tool.name).model_json_schema()["properties"])
+        if tool.name in {"explain_signal_driver", "find_signal_loads"}:
+            tool.description += (" Static queries take a design and signal_path. Add wave_path and check_at_time_ps "
+                "for selected branches or state_observation for a recorded clock edge. Inspect gaps for unknown evidence. "
+                "source_graph_path pins a historical manifest.")
+        if tool.name == "find_signal_loads":
+            driver_schema = next(t.inputSchema for t in _tools if t.name == "explain_signal_driver")
+            properties.update({key: driver_schema["properties"][key] for key in
+                               ("check_at_time_ps", "check_sample_phase", "state_observation")})
+            for key in ("dependentRequired", "not"):
+                tool.inputSchema[key] = driver_schema[key]
         if tool.name == "explain_signal_driver":
             tool.inputSchema["examples"] = [{
                 "signal_path": "tb.dut.q", "wave_path": "/path/to/run.vcd",
@@ -8599,7 +8756,7 @@ async def _query_slang_hierarchy(entry, plan, arguments, budget):
         if get_source_graph_execution_config() != config:
             raise ExecutionBindingChanged()
         entry.binding.require_policy_current()
-        receipt.update(final_artifact_fingerprint_sha256=outcome.entry.build_key.digest,
+        receipt.update(final_artifact_fingerprint_sha256=source_artifact_fingerprint(outcome.entry),
                        single_artifact_provenance=True, final_artifact_scope_match=True)
         return raw, receipt
 
@@ -8970,8 +9127,6 @@ async def _dispatch_design_query(name: str, args: dict, *, started=None, deadlin
             }
             if failure_events_observation is not None:
                 resolved["_failure_events_observation"] = failure_events_observation
-            if name in {"explain_signal_driver", "find_signal_loads"}:
-                resolved.setdefault("allow_bounded_bootstrap", True)
             if history_deadline is not None:
                 resolved["_design_query_started"] = started
             if trace_budget is not None:
@@ -9159,6 +9314,23 @@ async def _handle_property_check(args):
 async def _dispatch(name: str, args: dict):
     if any(key.startswith("_") for key in args):
         return schemas.ToolErrorResult(error="Reserved internal argument.", error_code="invalid_design_context_arguments")
+    from src.archive_connectivity import ArchivedContext, ArchiveError, TOOLS, validate
+    if name in TOOLS:
+        try:
+            validate(args)
+            if name in {"explain_signal_driver", "find_signal_loads"}:
+                from src.driver_consistency import validate_observation
+                validate_observation(args, _resolve_time)
+            if args.get("source_graph_path"):
+                from src.native_query import RequestBudget
+                limit = RequestBudget(args.get("timeout_sec", 30))
+                with anyio.fail_after(limit.remaining()):
+                    archive = await _run_in_cancellable_thread(lambda: ArchivedContext.open(args))
+                    return await _dispatch_inner(name, {**args, "_archive": archive, **archive.context})
+            if args.get("rebuild_source_graph") and "design_handle" not in args:
+                args = {**args, "backend_preference": "source"}
+        except ArchiveError as exc:
+            return schemas.ToolErrorResult(error=str(exc), error_code=exc.code)
     if name == "explain_property":
         return await _handle_explain_property(args)
     if name == 'verify_window' and args.get('mode')=='property':
@@ -9245,7 +9417,8 @@ async def _dispatch_inner(name: str, args: dict):
             return result
         args = {**args, "_bound_context": bound, "simulator": bound.context["simulator"],
                 "top_hint": bound.context.get("top_hint")}
-    block = None if bound is not None or args.get("_prepared_design") is not None or args.get("_native_query") is not None else _check_prerequisites(name, args)
+    has_design = bound is not None or any(args.get(key) is not None for key in ("_archive", "_prepared_design", "_native_query"))
+    block = None if has_design else _check_prerequisites(name, args)
     if block is not None:
         return schemas.PrerequisiteBlockResult.model_validate(block)
 
@@ -10200,6 +10373,14 @@ async def _dispatch_inner(name: str, args: dict):
         return _handle_diagnostic_snapshot(args)
 
     elif name == "explain_signal_driver":
+        if 'state_observation' in args:
+            from src.state_observation import resolve_request
+            args = {**args, '_state_observation': resolve_request(args['state_observation'], _resolve_time)}
+        if 'check_at_time_ps' in args:
+            args = {**args, '_driver_check_time_ps': _resolve_time(args['check_at_time_ps'])}
+        elif 'check_sample_phase' in args:
+            raise ValueError('check_sample_phase requires check_at_time_ps')
+        args = {"wave_path": None, **args}
         simulator = _resolve_session_simulator(args)
         root_binding = await _bind_wave_design_root(args, simulator)
         original_path = args["signal_path"]
@@ -10217,6 +10398,15 @@ async def _dispatch_inner(name: str, args: dict):
         if args.get('include_dependencies') and 'dependency_context' not in result:
             from src.driver_dependencies import unavailable
             result['dependency_context'] = unavailable(result.get('backend', 'static'), 'dynamic_evidence_unavailable')
+        if 'check_at_time_ps' in args and 'runtime_check' not in result:
+            from src.driver_consistency import unavailable
+            result['runtime_check'] = unavailable(result.get('backend', 'static'),
+                args['_driver_check_time_ps'], args.get('check_sample_phase', 'after'), 'dynamic_evidence_unavailable')
+        if 'state_observation' in args and 'state_update_context' not in result:
+            from src.state_observation import unavailable
+            request = args['_state_observation']
+            result['state_update_context'] = unavailable(result.get('backend', 'static'),
+                request['time_ps'], request['history_start_ps'], request['sample_phase'], 'dynamic_evidence_unavailable')
         if root_binding:
             from src.scope_metadata import file_identity
             if root_binding.wave_identity != file_identity(args["wave_path"]):
@@ -10232,7 +10422,7 @@ async def _dispatch_inner(name: str, args: dict):
         original_path = args["signal_path"]
         root_binding = await _bind_wave_design_root(args, simulator)
         if root_binding:
-            args = {**args, "signal_path": root_binding.to_design(original_path)}
+            args = {**args, "signal_path": root_binding.to_design(original_path), "_wave_design_binding": root_binding}
         result, backend_status = await _route_public_connectivity(
             operation="loads",
             args=args,
@@ -12162,6 +12352,9 @@ def _handle_parse_sim_log(args: dict) -> schemas.ParseSimLogResult:
 
 
 def _serialize_result(result: BaseModel | dict) -> str:
+    if isinstance(result, schemas.ExplainDriverResult) and result.wave_path is None:
+        return json.dumps({**result.model_dump(mode="json", exclude_none=True), "wave_path": None},
+                          ensure_ascii=False, indent=2)
     if isinstance(result, BaseModel):
         return result.model_dump_json(indent=2, exclude_none=True)
     return json.dumps(result, ensure_ascii=False, indent=2)
@@ -12169,6 +12362,9 @@ def _serialize_result(result: BaseModel | dict) -> str:
 
 def _format_error(exc: Exception) -> schemas.ToolErrorResult:
     from src.expression_errors import ExpressionError
+    from src.source_graph_archive import ArchiveError
+    if isinstance(exc, ArchiveError):
+        return schemas.ToolErrorResult(error=str(exc), error_code=exc.code)
     if isinstance(exc, ExpressionError):
         return schemas.ExpressionToolErrorResult.model_validate(exc.payload())
     message = str(exc)

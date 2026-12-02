@@ -42,8 +42,8 @@ NATIVE_IDENTITY_ERRORS = frozenset({
 
 
 _BUSINESS_FIELDS = {
-    "explain_signal_driver": {"signal_path", "wave_path", "recursive", "max_depth", "include_dependencies", "allow_bounded_bootstrap"},
-    "find_signal_loads": {"signal_path", "wave_path", "max_depth", "include_expr", "kind_filter", "allow_bounded_bootstrap"},
+    "explain_signal_driver": {"signal_path", "wave_path", "recursive", "max_depth", "include_dependencies", "check_at_time_ps", "check_sample_phase", "state_observation", "allow_bounded_bootstrap"},
+    "find_signal_loads": {"check_at_time_ps", "check_sample_phase", "state_observation", "signal_path", "wave_path", "max_depth", "include_expr", "kind_filter", "allow_bounded_bootstrap"},
     "trace_signal_path": {"from_signal", "to_signal", "wave_path", "expand_assigns"},
     "trace_x_source": {"wave_path", "signal_path", "time_ps", "max_depth", "mode", "history_start_ps",
         "signal_bits", "phase", "max_nodes", "max_events", "max_read_bytes"},
@@ -58,7 +58,8 @@ def validate_native_business(name, arguments):
         from .hierarchy_source_request import validate_source_query
         validate_source_query(name, {k: v for k, v in arguments.items() if k not in ROUTE_FIELDS})
         return
-    if set(arguments) - ROUTE_FIELDS - _BUSINESS_FIELDS[name]:
+    from .archive_connectivity import TOOLS, CONTROLS
+    if set(arguments) - ROUTE_FIELDS - _BUSINESS_FIELDS[name] - (CONTROLS if name in TOOLS else set()):
         raise ValueError("unsupported native query arguments")
     for key in ("recursive", "include_expr", "include_dependencies", "expand_assigns", "allow_bounded_bootstrap"):
         if key in arguments and type(arguments[key]) is not bool:
@@ -185,8 +186,13 @@ class NativeQueryInputs:
 
     @property
     def fallback_key(self):
-        payload = (1, self.compile_metadata_identity_sha256, self.ordered_compile_logs,
-                   self.simulator, self.selected_top, self.environment)
+        # A rewritten compile log starts a fresh observation even when the tool
+        # emitted identical text. A source-only edit must still fail a strict pin.
+        logs = {os.path.realpath(path) for path in self.ordered_compile_logs}
+        generations = [(r.path, r.device, r.inode, r.mtime_ns, r.ctime_ns)
+                       for r in self.metadata_snapshot.records if r.path in logs] if self.metadata_snapshot else []
+        payload = (2, self.compile_metadata_identity_sha256, self.ordered_compile_logs,
+                   self.simulator, self.selected_top, self.environment, generations)
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 

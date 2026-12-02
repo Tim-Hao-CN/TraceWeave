@@ -12,7 +12,7 @@ registered with MCP, and does not alter production routing.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -113,6 +113,7 @@ class ProjectionOptions:
     metadata: tuple[tuple[str, str], ...] = ()
     max_recorded_gaps: int = MAX_RECORDED_PROJECTION_GAPS
     semantic_search: Any | None = None
+    full_design: bool = False
 
     def __post_init__(self) -> None:
         if self.files_total < 0 or self.files_projected < 0:
@@ -164,6 +165,7 @@ class ProjectionReceipt:
     projection_scope: str
     requested_instance_count: int
     skeleton_definition_count: int
+    skipped_unelaborated_members: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -171,6 +173,7 @@ class ProjectionReceipt:
             "definition_specializations_seen": self.definition_specializations_seen,
             "assignment_facts_seen": self.assignment_facts_seen,
             "port_bindings_seen": self.port_bindings_seen,
+            "skipped_unelaborated_members": self.skipped_unelaborated_members,
             "skipped_bindings": self.skipped_bindings,
             "skipped_assignments": self.skipped_assignments,
             "projection_gap_count": self.projection_gap_count,
@@ -324,10 +327,12 @@ class SlangConnectivityProjector:
         self.frontend_version = frontend_version
         self.options = options or ProjectionOptions()
         self._gaps = _GapAccumulator(self.options.max_recorded_gaps)
+        self._full_member_visits = 0
         self._records: list[_InstanceRecord] = []
         self._record_by_path: dict[str, _InstanceRecord] = {}
         self._definition_representatives: dict[str, _InstanceRecord] = {}
         self._definition_name_to_ids: dict[str, set[str]] = defaultdict(set)
+        self._unelaborated_members = Counter()
         self._skipped_bindings = 0
         self._skipped_assignments = 0
         self._assignment_definition_ids: set[str] = set()
@@ -471,6 +476,7 @@ class SlangConnectivityProjector:
             port_bindings_seen=len(bindings),
             skipped_bindings=self._skipped_bindings,
             skipped_assignments=self._skipped_assignments,
+            skipped_unelaborated_members=sum(self._unelaborated_members[r.definition_id] for r in self._records),
             projection_gap_count=self._gaps.total,
             projection_gaps_truncated=self._gaps.truncated,
             projection_scope=(
@@ -542,6 +548,11 @@ class SlangConnectivityProjector:
             for instance in reversed(tuple(getattr(root, "topInstances", ())))
         ]
         while stack:
+            check_cancelled()
+            if self.options.full_design and len(self._records) >= 100000:
+                self._gaps.add(code="archive_instance_limit", message="Full-design instance limit reached",
+                               impact=CoverageStatus.INCONCLUSIVE, scopes=("*",), constructs=("hierarchy_scope",))
+                break
             symbol, parent_path, generate_scope = stack.pop()
             path = str(symbol.hierarchicalPath)
             if path in self._record_by_path:
@@ -565,7 +576,7 @@ class SlangConnectivityProjector:
             self._record_by_path[path] = record
             self._definition_representatives.setdefault(definition_id, record)
             self._definition_name_to_ids[str(symbol.definition.name)].add(definition_id)
-            children = list(_direct_child_instances(symbol.body, path))
+            children = list(_direct_child_instances(symbol.body, path, self._charge_semantic_member))
             for child, child_generate_scope in reversed(children):
                 stack.append((child, path, child_generate_scope))
         self._records.sort(key=lambda item: item.path)
@@ -576,6 +587,10 @@ class SlangConnectivityProjector:
 
     def _charge_semantic_member(self):
         check_cancelled()
+        if self.options.full_design:
+            self._full_member_visits += 1
+            if self._full_member_visits > 2000000:
+                raise SlangProjectionError("full_design_member_limit")
         search = self.options.semantic_search
         if search is not None:
             if self._semantic_member_visits >= search.max_members:
@@ -862,6 +877,27 @@ class SlangConnectivityProjector:
                     assignment_id="assign_" + hashlib.sha256(
                         f"{driver_id}|{fact.assignment_id}".encode()).hexdigest()[:20])
                     for fact in facts]
+            if kind == "UninstantiatedDef" and self.options.full_design:
+                child = str(member.hierarchicalPath)
+                self._unelaborated_members[record.definition_id] += 1
+                self._gaps.add(code="instance_not_elaborated", message=f"Unresolved definition {member.definitionName}",
+                               scopes=(child,), constructs=("instance",), location=self._location(member.location))
+                for connection in getattr(member.syntax, "connections", ()):
+                    self._charge_semantic_member()
+                    expr = getattr(connection, "expr", None)
+                    if expr is None or not getattr(connection, "name", None):
+                        continue
+                    # A named actual can be a resolved parent symbol even when the
+                    # missing child definition supplies no formal width or direction.
+                    name = str(expr).strip()
+                    actual = member.parentScope.find(name) if name.isidentifier() else None
+                    if actual is None or _kind_name(actual) not in {"Net", "Variable", "Port"}:
+                        continue
+                    pin = f"{child}.{str(connection.name).strip()}"
+                    self._gaps.add(code="port_direction_unresolved", message="Named connection to an unelaborated instance",
+                                   scopes=(str(actual.hierarchicalPath), pin), constructs=("named_port_connection",),
+                                   location=self._location(member.location))
+                continue
             if kind in {"Variable", "Net"}:
                 absolute_path = str(member.hierarchicalPath)
                 # A net declaration initializer is a continuous assignment;
@@ -869,7 +905,10 @@ class SlangConnectivityProjector:
                 initializer = getattr(member, 'initializer', None) if kind == 'Net' else None
                 packed_range = _packed_range(member)
                 if initializer is not None and packed_range is not None:
-                    assignment = SimpleNamespace(right=initializer)
+                    # Keep the target symbol on the synthetic assignment too:
+                    # dynamic timing checks inspect its declared net delay.
+                    assignment = SimpleNamespace(
+                        left=SimpleNamespace(symbol=member), right=initializer)
                     facts = self._assignment_facts(assignment, record, aliases,
                         kind=EdgeKind.CONTINUOUS_ASSIGN, boundary=BoundaryKind.COMBINATIONAL,
                         procedure_kind=None, controls=(), guard=None, generate_scope=generate_scope,
@@ -1395,7 +1434,9 @@ class SlangConnectivityProjector:
             generate_scope=generate_scope,
             fallback_location=self._location(symbol.location),
             dynamic=slang_dynamic.assignment(self, assignment, record, aliases,
-                                             process=str(symbol.location)),
+                                             process=str(symbol.location),
+                                             gaps=('temporal_context_unavailable',)
+                                             if getattr(symbol, 'delay', None) is not None else ()),
         )
 
     def _project_procedural_block(
@@ -2324,8 +2365,10 @@ def _definition_id(
 def _direct_child_instances(
     scope: Any,
     parent_instance_path: str,
+    checkpoint=check_cancelled,
 ) -> Iterable[tuple[Any, str | None]]:
     for member in scope:
+        checkpoint()
         kind = _kind_name(member)
         if kind == "GenerateBlock" and getattr(member, "isUninstantiated", False):
             continue
@@ -2335,7 +2378,7 @@ def _direct_child_instances(
             generate_scope = between[0] if len(between) == 2 else None
             yield member, generate_scope
         elif kind in {"GenerateBlock", "GenerateBlockArray", "InstanceArray"}:
-            yield from _direct_child_instances(member, parent_instance_path)
+            yield from _direct_child_instances(member, parent_instance_path, checkpoint)
 
 
 def _template_members(
